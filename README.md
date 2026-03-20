@@ -1,167 +1,223 @@
-# MoE Routing Strategy Comparison
+# Mixture-of-Experts Routing Strategy Comparison
 
-**CS273P Final Project** — Comparing three Mixture-of-Experts routing strategies on WikiText-103 language modeling.
+**CS273P Final Project**  
+**Sherwin Wang — University of California, Irvine**
 
-## Project Overview
+This repository contains the code, experiments, and analysis for a graduate-level project comparing **three Mixture-of-Experts (MoE) routing strategies** in a small-scale decoder-only transformer for language modeling:
 
-This project compares three MoE routing strategies on a transformer language model trained on WikiText-103:
+- **Token Choice (top-k with auxiliary load balancing)**
+- **Expert Choice (capacity-constrained top-k tokens per expert)**
+- **Auxiliary-Free Routing with z-loss**
 
-| Strategy | How it works | Key property |
-|---|---|---|
-| **Token Choice (top-2)** | Each token picks its top-2 experts | Requires auxiliary load-balancing loss |
-| **Expert Choice** | Each expert picks its top-K tokens | Load balanced by construction; some tokens dropped |
-| **Auxiliary-Free (z-loss)** | Token choice without aux loss; z-loss regularization | Eliminates hard-to-tune hyperparameter |
-
-All three are compared against a **dense baseline** (standard transformer with no MoE) at matched parameter counts.
+All routing strategies are compared against a **dense transformer baseline** under approximately matched parameter budgets so that the study isolates the effect of the **routing mechanism itself**, not raw model size.
 
 ---
 
-## Setup Instructions
+## 1. Project Summary
 
-```bash
-# Clone the repository
-git clone https://github.com/YOUR_USERNAME/moe-routing-comparison.git
-cd moe-routing-comparison
+Mixture-of-Experts layers replace a single dense feed-forward block with multiple expert feed-forward networks and a router that decides which experts process each token. This allows the model to increase total parameter capacity without activating every parameter for every token.
 
-# Install dependencies
-pip install -r requirements.txt
-```
+The main question in this project is:
 
-**Hardware:** Designed for Google Colab T4 GPU. All experiments complete in ~1 hour each.
+> **Which routing strategy gives the best tradeoff between language-model quality, load balance, and interpretable expert specialization in a controlled small-model setting?**
+
+To answer that question, this project evaluates the three routers above on **WikiText-2** using a 6-layer decoder-only transformer with GPT-2 tokenization and sequence length 256.
 
 ---
 
-## How to Train From Scratch
+## 2. Main Findings
 
-### 1. Run sanity checks first (2 minutes)
-```bash
-python experiments/sanity_check.py
-```
-Verifies all three routers on a tiny model — loss goes down, no NaNs, non-zero entropy.
+### Best overall router: **Token Choice**
 
-### 2. Train the dense baseline
-```bash
-bash experiments/run_baseline.sh
-```
+Among the 8-expert models, **token-choice routing achieved the best overall language-model quality**. It slightly outperformed both the dense baseline and the auxiliary-free z-loss variant, while also maintaining near-uniform expert utilization and clear expert specialization.
 
-### 3. Train all three MoE routers
-```bash
-bash experiments/run_main_comparison.sh
-```
+### Expert Choice was balanced, but underperformed
 
-### 4. Run the scaling ablation (4/8/16/32 experts)
-```bash
-bash experiments/run_scaling_ablation.sh token_choice  # or your best router
-```
+**Expert-choice routing achieved the highest utilization entropy**, meaning experts were used very evenly. However, it also produced a **high token-drop rate (~37%)**, which significantly hurt perplexity. In other words, balancing expert load alone was not enough; too many tokens were left without expert processing.
+
+### Auxiliary-Free z-loss was viable, but not best
+
+The **z-loss router trained successfully without an explicit auxiliary balancing loss**, showing that auxiliary-free routing can work in practice. Still, its routing distribution was more concentrated and less semantically clean than token choice, and its final perplexity was slightly worse.
+
+### Scaling result: 32 experts performed best in the ablation
+
+A follow-up scaling ablation with the best router showed that **32 experts achieved the strongest test perplexity** among the tested counts {4, 8, 16, 32}. Routing entropy increased nearly in line with the theoretical maximum as expert count increased, showing that the model continued to use larger expert sets effectively.
 
 ---
 
-## How to Run the Demo Notebook
+## 3. Final Experimental Setup
 
-```bash
-jupyter notebook notebooks/demo.ipynb
-```
+### Dataset
 
-The notebook loads pretrained checkpoints (no retraining needed) and reproduces:
-- Router assignment visualization on sample text
-- Main results table
-- Routing heatmaps
-- Loss curves and ablation plots
+The final implementation uses **WikiText-2**.
 
-**Runtime: < 15 minutes on Colab T4.**
+> Note: the original project proposal targeted WikiText-103, but the final experiments used WikiText-2 because it was more practical for repeated Colab-scale training and analysis.
 
----
+Dataset loading is handled through Hugging Face Datasets:
 
-## Where to Download WikiText-103
-
-WikiText-103 is downloaded automatically via HuggingFace Datasets:
 ```python
 from datasets import load_dataset
-dataset = load_dataset("wikitext", "wikitext-103-v1")
+
+dataset = load_dataset("wikitext", "wikitext-2-v1")
 ```
 
-No manual download needed. ~500MB, tokenized with GPT-2 BPE (50,257 vocab).
+### Model Configuration
 
----
+| Component | Value |
+|---|---:|
+| Architecture | Decoder-only transformer |
+| Layers | 6 |
+| Attention heads | 8 |
+| Embedding dimension | 256 |
+| Sequence length | 256 |
+| Tokenizer | GPT-2 BPE |
+| Vocabulary size | 50,257 |
+| Dense FFN hidden dimension | 1024 |
+| MoE experts (main comparison) | 8 |
+| Training duration | 10 epochs |
 
-## Expert Choice Capacity Factor — Explained
+### Fairness Constraint
 
-This is the key mechanism that makes Expert Choice routing work:
-
-```
-┌─────────────────────────────────────────────────────┐
-│                   TOKEN CHOICE                       │
-│                                                      │
-│   Token₁ ──→ scores all experts ──→ picks Expert 2,5│
-│   Token₂ ──→ scores all experts ──→ picks Expert 2,2│  ← imbalanced!
-│   Token₃ ──→ scores all experts ──→ picks Expert 2,7│
-│   Token₄ ──→ scores all experts ──→ picks Expert 2,1│
-│                                                      │
-│   Problem: Expert 2 is overloaded (4/4 tokens)      │
-│   Solution: auxiliary loss to penalize imbalance     │
-└─────────────────────────────────────────────────────┘
-
-┌─────────────────────────────────────────────────────┐
-│                   EXPERT CHOICE                      │
-│                                                      │
-│   Expert₁ ──→ scores all tokens ──→ picks Token 1,3 │
-│   Expert₂ ──→ scores all tokens ──→ picks Token 2,4 │  ← balanced!
-│   Expert₃ ──→ scores all tokens ──→ picks Token 1,2 │
-│   Expert₄ ──→ scores all tokens ──→ picks Token 3,4 │
-│                                                      │
-│   Each expert picks exactly K tokens:                │
-│   K = (num_tokens / num_experts) × capacity_factor   │
-│                                                      │
-│   capacity_factor = 1.0  → perfect balance, more drops│
-│   capacity_factor = 1.25 → 25% buffer, fewer drops   │
-│                                                      │
-│   Dropped tokens (not picked by any expert):         │
-│   → pass through via residual (identity) connection  │
-└─────────────────────────────────────────────────────┘
-```
-
-### Capacity Factor Formula
+To keep comparisons fair, each MoE expert uses a hidden dimension scaled roughly as:
 
 ```python
-capacity = int((sequence_length / num_experts) * capacity_factor)
+expert_hidden_dim = dense_ffn_dim / num_experts
 ```
 
-With 256 tokens, 8 experts, capacity_factor=1.25:
-- Each expert picks: `int(256/8 × 1.25) = 40 tokens`
-- Total slots: `8 × 40 = 320` (but only 256 tokens exist)
-- Buffer ensures most tokens get picked by at least one expert
-
-**If token drop rate exceeds 10%, increase capacity_factor.**
+This keeps the total feed-forward parameter budget approximately aligned with the dense baseline. The project is therefore comparing **routing strategy**, not simply giving MoE models more total capacity for free.
 
 ---
 
-## File Structure
+## 4. Routing Strategies Compared
 
+| Strategy | Mechanism | Strength | Main drawback |
+|---|---|---|---|
+| **Token Choice** | Each token selects its top-k experts | Strong quality + clear specialization | Requires auxiliary load-balancing term |
+| **Expert Choice** | Each expert selects its top-k tokens under fixed capacity | Balanced utilization by construction | Can drop many tokens |
+| **Aux-Free (z-loss)** | Token-choice style routing regularized with z-loss | Removes balancing-loss hyperparameter | More concentrated routing, slightly worse quality |
+| **Dense Baseline** | Standard transformer FFN | Stable reference point | No expert specialization or sparse scaling |
+
+---
+
+## 5. Key Results
+
+### 8-Expert Main Comparison
+
+Approximate final validation/test perplexities from the final run:
+
+| Model | Final PPL (approx.) | Interpretation |
+|---|---:|---|
+| **Token Choice** | **~70** | Best overall |
+| Dense Baseline | ~71 | Strong reference |
+| Aux-Free (z-loss) | ~72 | Competitive, but slightly worse |
+| Expert Choice | ~94 | Lowest quality despite balanced utilization |
+
+### Routing Entropy
+
+For 8 experts, the maximum possible expert-utilization entropy is:
+
+```python
+log(8) ≈ 2.08
 ```
+
+Observed behavior:
+
+- **Token Choice:** converged near the maximum
+- **Expert Choice:** also near maximum by construction
+- **z-loss:** clearly lower (~1.85–1.86), indicating more concentrated routing
+
+### Expert Choice Token Drop Rate
+
+Expert-choice routing stabilized at a **token-drop rate around 0.37**, meaning roughly **37% of tokens were not selected by any expert**. This is the main reason it underperformed despite excellent load balance.
+
+---
+
+## 6. Specialization Analysis
+
+One of the most interesting parts of the project is that experts developed recognizable specialization patterns even at modest scale.
+
+Tokens were grouped into broad categories:
+
+- punctuation
+- numbers
+- function words
+- proper nouns
+- content words
+
+### What emerged
+
+#### Token Choice
+- Numbers strongly specialized to one expert
+- Function words clustered across a small subset of experts
+- Proper nouns and punctuation showed distinct preferences
+- Overall pattern was the cleanest and most interpretable
+
+#### Expert Choice
+- Also showed strong specialization
+- In some cases specialization was even sharper than token choice
+- But good specialization did **not** translate into good perplexity because capacity constraints caused heavy token dropping
+
+#### z-loss
+- Specialization existed, but was more concentrated around fewer experts
+- This matched the lower entropy seen in the training curves
+
+This supports one of the report's main conclusions:
+
+> **Load balance and specialization are useful diagnostics, but neither alone guarantees the best language-model quality.**
+
+---
+
+## 7. Scaling Ablation
+
+After identifying **token choice** as the best router in the main comparison, the project ran an expert-count sweep with:
+
+- 4 experts
+- 8 experts
+- 16 experts
+- 32 experts
+
+Approximate results:
+
+| Experts | Test PPL (approx.) | Entropy (approx.) |
+|---|---:|---:|
+| 4 | 69.5 | 1.38 |
+| 8 | 70.6 | 2.07 |
+| 16 | 75.0 | 2.76 |
+| 32 | **66.2** | 3.45 |
+
+### Takeaway
+
+Entropy increased almost exactly with the theoretical maximum as the expert count rose, showing that the router continued to use the larger expert pool effectively. Performance was **not monotonic**, but **32 experts performed best overall** in this ablation.
+
+---
+
+## 8. Repository Structure
+
+```text
 moe-routing-comparison/
 ├── models/
-│   ├── transformer.py          # Dense baseline transformer
-│   ├── moe_layer.py            # MoE FFN layer (shared scaffold)
-│   ├── moe_transformer.py      # Full MoE transformer model
+│   ├── transformer.py
+│   ├── moe_layer.py
+│   ├── moe_transformer.py
 │   └── routers/
-│       ├── token_choice.py     # Top-2 token choice router
-│       ├── expert_choice.py    # Expert choice with capacity factor
-│       └── zloss.py            # Auxiliary-free z-loss router
+│       ├── token_choice.py
+│       ├── expert_choice.py
+│       └── zloss.py
 ├── training/
-│   ├── train.py                # Main training loop
-│   ├── data.py                 # WikiText-103 loading + tokenization
-│   └── metrics.py              # Perplexity, entropy, stability logging
+│   ├── train.py
+│   ├── data.py
+│   └── metrics.py
 ├── experiments/
-│   ├── sanity_check.py         # Verify routers before full training
-│   ├── run_baseline.sh         # Dense baseline
-│   ├── run_main_comparison.sh  # All three routers
-│   └── run_scaling_ablation.sh # 4/8/16/32 expert sweep
+│   ├── sanity_check.py
+│   ├── run_baseline.sh
+│   ├── run_main_comparison.sh
+│   └── run_scaling_ablation.sh
 ├── analysis/
-│   ├── heatmaps.py             # Router heatmap generation
-│   ├── stability.py            # Routing stability / jitter analysis
-│   └── plots.py                # Loss curves, ablation plots, tables
+│   ├── heatmaps.py
+│   ├── stability.py
+│   └── plots.py
 ├── notebooks/
-│   └── demo.ipynb              # Professor-facing demo notebook
+│   └── demo.ipynb
 ├── results/
 │   ├── figures/
 │   └── tables/
@@ -171,42 +227,141 @@ moe-routing-comparison/
 
 ---
 
-## Model Specifications
+## 9. Setup
 
-| Parameter | Value |
-|---|---|
-| Layers | 6 |
-| Attention heads | 8 |
-| Embedding dim | 256 |
-| Dense FFN hidden dim | 1024 |
-| Expert FFN hidden dim | 1024 / num_experts |
-| Sequence length | 256 |
-| Tokenizer | GPT-2 BPE (50,257 vocab) |
-| Parameters (dense) | ~15M |
+```bash
+git clone https://github.com/Sherwin-W/moe-routing-comparison.git
+cd moe-routing-comparison
+pip install -r requirements.txt
+```
 
-**Key design choice:** Each expert's FFN hidden dim = `d_ff / num_experts`, so total MoE parameters match the dense baseline. We're comparing routing strategy, not parameter count.
+### Recommended hardware
+
+The experiments were designed around **Google Colab T4** usage. Full training runs were intended to be practical in a course-project environment rather than at production scale.
 
 ---
 
-## Metrics Tracked
+## 10. How to Run
 
-| Metric | Why it matters |
-|---|---|
-| Test perplexity | Primary quality measure |
-| Expert utilization entropy | Load balance across experts |
-| Token drop rate | Expert Choice only — fraction of unrouted tokens |
-| Router logit magnitude | What z-loss directly controls |
-| Loss curve stability | Some routers oscillate early |
-| Convergence speed | Steps to target perplexity |
-| Routing jitter | Do tokens consistently route to the same expert? |
-| Router heatmaps | Expert specialization patterns |
+### Sanity check
+
+```bash
+python experiments/sanity_check.py
+```
+
+This verifies that:
+- losses decrease,
+- no NaNs appear,
+- routers produce non-degenerate assignments,
+- entropy is non-zero.
+
+### Train dense baseline
+
+```bash
+bash experiments/run_baseline.sh
+```
+
+### Train main routing comparison
+
+```bash
+bash experiments/run_main_comparison.sh
+```
+
+### Run scaling ablation
+
+```bash
+bash experiments/run_scaling_ablation.sh token_choice
+```
 
 ---
 
-## References
+## 11. Demo / Analysis Notebook
 
-1. Fedus et al. (2021) — *Switch Transformers: Scaling to Trillion Parameter Models*
-2. Jiang et al. (2024) — *Mixtral of Experts*
-3. Zhou et al. (2022) — *Mixture-of-Experts with Expert Choice Routing*
-4. Zoph et al. (2022) — *ST-MoE: Designing Stable and Transferable Sparse Expert Models*
-5. Vaswani et al. (2017) — *Attention Is All You Need*
+```bash
+jupyter notebook notebooks/demo.ipynb
+```
+
+The notebook is intended to reproduce the main analysis artifacts from the project, including:
+
+- loss curves
+- validation perplexity curves
+- expert-utilization entropy
+- token-drop-rate analysis
+- routing heatmaps by token category
+- qualitative token-to-expert routing visualizations
+- scaling-ablation plots
+
+---
+
+## 12. Interpreting Expert Choice Capacity
+
+Expert-choice routing enforces balance by assigning a fixed token budget to each expert:
+
+```python
+capacity = int((sequence_length / num_experts) * capacity_factor)
+```
+
+For example, with 256 tokens, 8 experts, and a capacity factor of 1.25:
+
+```python
+capacity = int((256 / 8) * 1.25) = 40
+```
+
+That means each expert may select up to 40 tokens.
+
+This gives the router some slack, but if too many tokens are still left unmatched, the model's quality suffers. In this project, expert choice remained balanced but dropped too many tokens, which is why it underperformed.
+
+---
+
+## 13. Why This Project Matters
+
+This project is small compared with production MoE systems, but it still demonstrates several important ideas from modern sparse language models:
+
+- sparse activation can create meaningful expert specialization,
+- router design strongly affects quality,
+- balanced utilization does not automatically imply better performance,
+- auxiliary-free routing is viable but not always optimal,
+- scaling expert count changes both entropy and downstream quality.
+
+The project therefore serves as a compact empirical study of a question that matters in much larger MoE systems: **how should sparse capacity be allocated across tokens?**
+
+---
+
+## 14. Limitations
+
+This repository reflects a course project, so several limitations are important:
+
+- experiments were run at modest scale,
+- the final dataset was WikiText-2 rather than WikiText-103,
+- the study appears to use a single seed,
+- results are focused on model quality and routing behavior rather than full throughput/system benchmarks,
+- some values reported in the paper are rounded from saved plots.
+
+---
+
+## 15. Future Work
+
+Natural next steps include:
+
+- reducing expert-choice token drop rate through better capacity scheduling,
+- trying adaptive or soft-capacity expert-choice variants,
+- adding multi-seed evaluations,
+- measuring throughput and compute efficiency directly,
+- extending the comparison to larger datasets and larger models,
+- testing whether z-loss becomes more competitive at larger scale.
+
+---
+
+## 16. References
+
+1. Vaswani et al. (2017), *Attention Is All You Need*  
+2. Fedus et al. (2021), *Switch Transformers: Scaling to Trillion Parameter Models*  
+3. Zhou et al. (2022), *Mixture-of-Experts with Expert Choice Routing*  
+4. Zoph et al. (2022), *ST-MoE: Designing Stable and Transferable Sparse Expert Models*  
+5. Jiang et al. (2024), *Mixtral of Experts*  
+
+---
+
+## 17. Paper
+
+The full project paper summarizes the experimental design, results, and discussion in a more formal format. If you are reading this repository for class evaluation, the README is the quick overview and the paper is the complete write-up.
